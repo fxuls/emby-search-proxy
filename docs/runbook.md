@@ -175,6 +175,16 @@ docker logs --since 1h emby-searchfix 2>&1 | grep 'rows  failed'      # should b
 cd ~/docker/emby && $EDITOR docker-compose.yml && docker compose up -d searchfix
 ```
 
+## Stale home-row ids (1.10.0)
+
+```bash
+docker logs --since 1d emby-searchfix 2>&1 | grep '^.\{20\}stale' | tail   # "-> <new id>" = rescued, "unknown" = empty row
+docker exec emby-searchfix wget -qO- http://127.0.0.1:8080/health          # ... stale=<ids remembered>
+```
+Off: `STALE_ROWS=0` in the compose file, then `docker compose up -d searchfix`.
+"unknown" lines right after deploy are ids issued before searchfix started remembering; they
+stop once those apps reload their home screen.
+
 Full removal from the row path: delete the `/Sections/[^/]+/Items` line in the
 `map` in `nginx/default.conf`, check the container sees it, then
 `docker exec emby-proxy nginx -t && docker exec emby-proxy nginx -s reload`.

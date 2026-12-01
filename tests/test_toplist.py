@@ -235,6 +235,7 @@ class ServerTest(unittest.TestCase):
         cm.build()
         server.COPIES = cm
         server.TOPLIST_ROW_REWRITE = True   # off by default since 1.8.3; these tests cover the code
+        server.SECTION_MEMORY = None        # stale-id rescue has its own tests (test_server.py)
         cls.server_mod = server
         cls.fix = serve(server.Handler)
         cls.base = f"http://127.0.0.1:{cls.fix.server_port}"

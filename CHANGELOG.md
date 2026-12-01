@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.10.0 — 2026-11-30
+- **Fix: home rows went blank after every Home Screen Companion sync** (`searchfix/staleids.py`).
+  The sync deletes and recreates each user's home sections, so every row gets a new id.
+  Apps that keep their row list (seen on iOS and Android TV) keep asking for the old ids,
+  and Emby answers 500 (NullReferenceException in `ContentService.Get(GetSectionItems)`).
+  Skipping no-op syncs (2026-11-10) made it rarer, but the daily row rotation still
+  changes ids. searchfix now remembers what each section id it has seen showed (type, name,
+  tag/genre/studio query, library), keeps that in `/data/section_ids.json` (45 days), and
+  serves a stale id from the user's current copy of the same row. An id it never saw goes
+  to Emby as before; only Emby's 5xx becomes an empty row. Fails open.
+- New env: `STALE_ROWS` (default on), `SECTION_MEMORY` (file path; empty = memory only).
+- `/health` adds `stale=<ids remembered>|off`.
+
 ## 1.9.0 — 2026-11-10
 - **Home rows sorted by rating get a new order every day** (`searchfix/rowshuffle.py`,
   `docs/row-shuffle.md`). Score = rating + SIGMA × a per-title, per-day normal

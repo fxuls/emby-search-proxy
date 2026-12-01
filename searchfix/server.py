@@ -2,7 +2,9 @@
 on their home rows (toplist.py).
 
 nginx sends these requests here; everything else goes straight to Emby:
-  GET .../Users/{u}/Sections/{id}/Items   home rows: rating-sorted rows get a daily
+  GET .../Users/{u}/Sections/{id}/Items   home rows: a stale section id (HSC re-sync) is
+                                          served from the user's current copy of the row
+                                          (staleids.py); rating-sorted rows get a daily
                                           rating jitter (rowshuffle.py, ROW_SHUFFLE=1);
                                           the HSC copy swap (toplist.py) is off since 1.8.3
   GET .../Items/{id}/Images/...?tag=hsc…  numbered top-list posters
@@ -43,6 +45,7 @@ import expand
 import fuzzy
 import rank
 import rowshuffle
+import staleids
 import toplist
 from rank import drop_hsc_copies  # noqa: F401  (re-exported for tests)
 from library import LibraryIndex
@@ -85,6 +88,11 @@ ROW_SHUFFLE_ROLLOVER_HOUR = int(os.environ.get("ROW_SHUFFLE_ROLLOVER_HOUR", "4")
 ROW_SHUFFLE_SORTBYS = {rowshuffle.norm_sort(x) for x in
                        os.environ.get("ROW_SHUFFLE_SORTBY", "CommunityRating,SortName").split(";") if x.strip()}
 ROW_SECTIONS = rowshuffle.TTLCache(SECTION_TTL)       # user id -> {section id: section}
+# Stale home-row ids (staleids.py): an id HSC's sync replaced is served from the user's
+# current copy of that row instead of Emby's 500. Off: STALE_ROWS=0.
+STALE_ROWS = os.environ.get("STALE_ROWS", "1") == "1"
+SECTION_MEMORY = (staleids.SectionMemory(os.environ.get("SECTION_MEMORY", "/data/section_ids.json"))
+                  if STALE_ROWS else None)
 ROW_MEMBERS = rowshuffle.TTLCache(float(os.environ.get("ROW_SHUFFLE_MEMBERS_TTL", "600")))
 # Client params never forwarded to the Ids fetch: we do the paging and the order.
 ROW_DROP = {"startindex", "limit", "sortby", "sortorder", "randomseed", "parentid", "ids"}
@@ -356,10 +364,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(502, [("Content-Type", "text/plain")], b"emby unreachable\n")
         return self.send(status, headers, body)
 
-    def home_section(self, prefix, uid, sid, auth):
-        """This user's home section sid (Emby's HomeSections entry), or None."""
+    def user_sections(self, prefix, uid, auth, need=None):
+        """{section id: section} for this user (cached), refetched if need isn't in it.
+        None if Emby wouldn't say."""
         secs = ROW_SECTIONS.get(uid)
-        if secs is None or sid not in secs:
+        if secs is None or (need is not None and need not in secs):
             st, _, b = self.fetch(f"{prefix}/Users/{uid}/HomeSections?{urllib.parse.urlencode(auth)}",
                                   send_body=False)
             if st != 200:
@@ -368,7 +377,41 @@ class Handler(BaseHTTPRequestHandler):
             rows = d if isinstance(d, list) else d.get("Items", [])
             secs = {s.get("Id"): s for s in rows}
             ROW_SECTIONS.put(uid, secs)
-        return secs.get(sid)
+            if SECTION_MEMORY is not None:
+                SECTION_MEMORY.remember(uid, rows)
+        return secs
+
+    def home_section(self, prefix, uid, sid, auth):
+        """This user's home section sid (Emby's HomeSections entry), or None."""
+        secs = self.user_sections(prefix, uid, auth, need=sid)
+        return secs.get(sid) if secs else None
+
+    def rescue_section(self, prefix, uid, sid, pairs):
+        """A row request for a section id the user no longer has (HSC re-synced the rows).
+        Returns the (prefix, uid, sid) to serve, with self.path rewritten to the current id;
+        or None when the response has already been sent (no current copy: Emby's 500
+        becomes an empty row)."""
+        auth = [(k, v) for k, v in pairs if k.lower() == "api_key" or k.lower().startswith("x-emby-")]
+        secs = self.user_sections(prefix, uid, auth, need=sid)
+        if secs is None or sid in secs:
+            return prefix, uid, sid
+        new = SECTION_MEMORY.resolve(uid, sid, list(secs.values()))
+        if new:
+            u = urllib.parse.urlsplit(self.path)
+            path = re.sub(rf"/sections/{re.escape(sid)}/", f"/Sections/{new}/", u.path, count=1, flags=re.I)
+            self.path = path + ("?" + u.query if u.query else "")
+            name = secs[new].get("CustomName") or secs[new].get("Name") or "?"
+            log(f"stale client={self.client_name()!r} section={sid} -> {new} row={name!r}")
+            return prefix, uid, new
+        status, headers, body = self.fetch(self.path)
+        if status < 500:
+            self.send(status, headers, body)
+            return None
+        log(f"stale client={self.client_name()!r} section={sid} unknown; empty row instead of {status}")
+        out = json.dumps({"Items": [], "TotalRecordCount": 0}).encode()
+        self.send(200, [("Content-Type", "application/json; charset=utf-8")], out,
+                  extra=[("X-Searchfix", "stale")])
+        return None
 
     def row_members(self, prefix, uid, sid, auth):
         """[(id, rating)] of the whole row in Emby's order, as this user sees it."""
@@ -520,7 +563,9 @@ class Handler(BaseHTTPRequestHandler):
             sl = "searchlog=on" if SEARCHLOG else "searchlog=off"
             tl = f"toplist={len(COPIES)}" if COPIES and COPIES.ready else "toplist=off"
             rs = f"rows=sigma{ROW_SHUFFLE_SIGMA:g}" if ROW_SHUFFLE else "rows=off"
-            return self.send(200, [("Content-Type", "text/plain")], f"ok {people} {fz} {sl} {tl} {rs}\n".encode())
+            st = f"stale={len(SECTION_MEMORY)}" if SECTION_MEMORY is not None else "stale=off"
+            return self.send(200, [("Content-Type", "text/plain")],
+                             f"ok {people} {fz} {sl} {tl} {rs} {st}\n".encode())
 
         parsed = urllib.parse.urlsplit(self.path)
         pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
@@ -537,6 +582,13 @@ class Handler(BaseHTTPRequestHandler):
         if img:
             return self.handle_hsc_image(*img)
         sec = toplist.section_request(self.command, parsed.path)
+        if sec and SECTION_MEMORY is not None:
+            try:
+                sec = self.rescue_section(*sec, pairs)
+            except Exception as e:   # never break the home screen: carry on as before
+                log(f"stale check failed ({e!r}) for section {sec[2]}")
+            if sec is None:
+                return
         if sec and ROW_SHUFFLE:
             return self.handle_row_shuffle(*sec, pairs)
         if sec and TOPLIST_ROW_REWRITE and COPIES is not None and COPIES.ready:

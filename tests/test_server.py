@@ -12,11 +12,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "searchfix"))
 os.environ["CANDIDATE_POOL"] = "50"
 os.environ["UPSTREAM_TIMEOUT"] = "5"
+os.environ["SECTION_MEMORY"] = ""   # in memory only
 
 
 class FakeEmby(BaseHTTPRequestHandler):
     seen = []
     fail_media = False
+    # user u's home sections; tests swap this list to simulate an HSC re-sync
+    home = [{"Id": "c1", "Name": "Christmas", "CustomName": "Christmas", "SectionType": "items",
+             "Query": {"TagIds": ["476437"]}}]
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *a):
@@ -43,6 +47,15 @@ class FakeEmby(BaseHTTPRequestHandler):
                 t = q.get("IncludeItemTypes")
                 its = [i for i in allx if not t or i["Type"] in t.split(",")]
                 body, status = json.dumps({"Items": its}).encode(), 200
+        elif u.path.endswith("/HomeSections"):
+            body, status = json.dumps(FakeEmby.home).encode(), 200
+        elif "/Sections/" in u.path:
+            sid = u.path.split("/Sections/")[1].split("/")[0]
+            sec = [x for x in FakeEmby.home if x["Id"] == sid]
+            if sec:
+                body, status = json.dumps({"Items": [{"Id": "m", "Name": sec[0]["Name"]}]}).encode(), 200
+            else:   # Emby: NullReferenceException in ContentService.Get(GetSectionItems)
+                body, status = b"Object reference not set to an instance of an object.", 500
         elif u.path.endswith("/boom"):
             body, status = b"nope", 500
         elif u.path.endswith("/ItemTypes"):
@@ -116,6 +129,22 @@ class ServerTest(unittest.TestCase):
 
     def setUp(self):
         FakeEmby.seen.clear()
+
+    def test_stale_section_served_from_current_copy(self):
+        FakeEmby.home = [{"Id": "c1", "Name": "Christmas", "CustomName": "Christmas", "SectionType": "items",
+                          "Query": {"TagIds": ["476437"]}}]
+        self.assertEqual(self.get("/emby/Users/u/Sections/c1/Items?Limit=12")[0], 200)   # learns c1
+        FakeEmby.home = [dict(FakeEmby.home[0], Id="c2")]                                 # HSC re-sync
+        self.server_mod.ROW_SECTIONS.put("u", None)
+        s, h, b = self.get("/emby/Users/u/Sections/c1/Items?Limit=12")
+        self.assertEqual(s, 200)
+        self.assertEqual(json.loads(b)["Items"][0]["Name"], "Christmas")
+        self.assertIn("/Sections/c2/Items?Limit=12", FakeEmby.seen[-1][0])
+
+    def test_unknown_stale_section_is_empty_not_500(self):
+        FakeEmby.home = [{"Id": "c9", "Name": "Other", "SectionType": "items", "Query": {"TagIds": ["1"]}}]
+        s, h, b = self.get("/emby/Users/u/Sections/never-seen/Items")
+        self.assertEqual((s, json.loads(b)["Items"], h.get("X-Searchfix")), (200, [], "stale"))
 
     def test_health(self):
         self.assertEqual(self.get("/health")[0], 200)
