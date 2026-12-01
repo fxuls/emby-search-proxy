@@ -19,6 +19,8 @@ import json
 import os
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 import rowshuffle
 
@@ -114,3 +116,35 @@ class SectionMemory:
             os.replace(tmp, self.path)
         except OSError:
             pass
+
+
+def poll_all_users(memory, upstream, api_key, minutes, log):
+    """Every `minutes`, remember every user's sections, so ids get learned even for users
+    who don't open the app between two syncs. Runs in a daemon thread."""
+    def get(path):
+        url = f"{upstream}/emby{path}?{urllib.parse.urlencode({'api_key': api_key})}"
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return json.loads(r.read())
+
+    def once():
+        users = get("/Users")
+        n = 0
+        for u in users:
+            if (u.get("Policy") or {}).get("IsDisabled"):
+                continue
+            d = get(f"/Users/{u['Id']}/HomeSections")
+            memory.remember(u["Id"], d if isinstance(d, list) else d.get("Items", []))
+            n += 1
+        memory.maybe_save(force=True)
+        return n
+
+    def loop():
+        while True:
+            try:
+                n = once()
+                log(f"stale: polled {n} users, {len(memory)} section ids remembered")
+            except Exception as e:
+                log(f"stale: poll failed ({e!r})")
+            time.sleep(minutes * 60)
+
+    threading.Thread(target=loop, name="stale-poll", daemon=True).start()

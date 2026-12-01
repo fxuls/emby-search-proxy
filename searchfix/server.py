@@ -93,6 +93,7 @@ ROW_SECTIONS = rowshuffle.TTLCache(SECTION_TTL)       # user id -> {section id: 
 STALE_ROWS = os.environ.get("STALE_ROWS", "1") == "1"
 SECTION_MEMORY = (staleids.SectionMemory(os.environ.get("SECTION_MEMORY", "/data/section_ids.json"))
                   if STALE_ROWS else None)
+STALE_POLL_MINUTES = float(os.environ.get("STALE_POLL_MINUTES", "10"))   # learn every user's ids; 0 = off
 ROW_MEMBERS = rowshuffle.TTLCache(float(os.environ.get("ROW_SHUFFLE_MEMBERS_TTL", "600")))
 # Client params never forwarded to the Ids fetch: we do the paging and the order.
 ROW_DROP = {"startindex", "limit", "sortby", "sortorder", "randomseed", "parentid", "ids"}
@@ -728,6 +729,8 @@ def main():
         log("library: EMBY_API_KEY not set, people signal and fuzzy search off")
     if API_KEY and TOPLIST_ENABLED:
         COPIES = toplist.CopyMap(UPSTREAM, API_KEY, TOPLIST_REFRESH_MINUTES, log).start()
+    if API_KEY and SECTION_MEMORY is not None and STALE_POLL_MINUTES > 0:
+        staleids.poll_all_users(SECTION_MEMORY, UPSTREAM, API_KEY, STALE_POLL_MINUTES, log)
     try:
         SEARCHLOG = SearchLog(SEARCH_DB, UserNames(UPSTREAM, API_KEY), log).start()
     except Exception as e:

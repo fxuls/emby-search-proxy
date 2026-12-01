@@ -10,7 +10,10 @@
   tag/genre/studio query, library), keeps that in `/data/section_ids.json` (45 days), and
   serves a stale id from the user's current copy of the same row. An id it never saw goes
   to Emby as before; only Emby's 5xx becomes an empty row. Fails open.
-- New env: `STALE_ROWS` (default on), `SECTION_MEMORY` (file path; empty = memory only).
+- With `EMBY_API_KEY`, every enabled user's sections are also polled every `STALE_POLL_MINUTES`
+  (10), so ids are learned for people who don't open the app between two syncs.
+- New env: `STALE_ROWS` (default on), `SECTION_MEMORY` (file path; empty = memory only),
+  `STALE_POLL_MINUTES` (10; 0 = off).
 - `/health` adds `stale=<ids remembered>|off`.
 
 ## 1.9.0 — 2026-11-10
